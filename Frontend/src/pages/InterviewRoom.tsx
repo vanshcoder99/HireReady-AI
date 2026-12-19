@@ -114,12 +114,13 @@ function InterviewRoom() {
   const studioContainerRef = useRef<HTMLDivElement | null>(null)
   const socketRef = useRef<any>(null)
   const peerRef = useRef<RTCPeerConnection | null>(null)
+  const peerSocketIdRef = useRef<string | null>(null)
   const localStreamRef = useRef<MediaStream | null>(null)
   const remoteStreamRef = useRef<MediaStream | null>(null)
   const screenStreamRef = useRef<MediaStream | null>(null)
   const chatEndRef = useRef<HTMLDivElement | null>(null)
   const typingTimeoutRef = useRef<any>(null)
-  const pendingIceCandidatesRef = useRef<RTCIceCandidateInit[]>([])
+  const pendingIceCandidatesRef = useRef<{ socketId: string, candidate: RTCIceCandidateInit }[]>([])
   const fallbackOfferTimeoutRef = useRef<any>(null)
   const receivedOfferRef = useRef<boolean>(false)
   const iceServersRef = useRef<RTCConfiguration>(DEFAULT_ICE_SERVERS)
@@ -235,14 +236,15 @@ function InterviewRoom() {
 
   // Helper to drain buffered ICE candidates once remoteDescription is set
   const processPendingIceCandidates = async (pc: RTCPeerConnection) => {
-    while (pendingIceCandidatesRef.current.length > 0) {
-      const candidate = pendingIceCandidatesRef.current.shift()
-      if (candidate) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(candidate))
-        } catch (err) {
-          console.warn('Deferred ICE candidate error:', err)
-        }
+    if (pc !== peerRef.current || !pc.remoteDescription) return
+    const pending = pendingIceCandidatesRef.current.splice(0)
+    for (const { socketId, candidate } of pending) {
+      if (pc !== peerRef.current) return
+      if (socketId !== peerSocketIdRef.current) continue
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate))
+      } catch (err) {
+        console.warn('Deferred ICE candidate error:', err)
       }
     }
   }
@@ -256,16 +258,18 @@ function InterviewRoom() {
       }
       remoteVideoRef.current.setAttribute('playsinline', 'true')
       remoteVideoRef.current.play().then(() => {
-        setIsRemoteAudioMutedByBrowser(false)
+        if (remoteVideoRef.current?.srcObject !== stream) return
+        setIsRemoteAudioMutedByBrowser(remoteVideoRef.current.muted)
         setPeerConnected(true)
       }).catch((err) => {
+        if (remoteVideoRef.current?.srcObject !== stream) return
         console.warn('Remote video unmuted autoplay prevented, playing muted:', err)
         if (remoteVideoRef.current) {
           remoteVideoRef.current.muted = true
           setIsRemoteAudioMutedByBrowser(true)
           remoteVideoRef.current.play().then(() => {
-            setPeerConnected(true)
-          }).catch((e2) => console.error('Muted autoplay also failed:', e2))
+            if (remoteVideoRef.current?.srcObject === stream) setPeerConnected(true)
+          }).catch((e2) => console.warn('Muted autoplay also failed:', e2))
         }
       })
     }
@@ -281,34 +285,23 @@ function InterviewRoom() {
     }
   }
 
-  // Keep local stream bound to localVideoRef even after layout changes / tab switches
+  const attachLocalStream = useCallback((stream: MediaStream) => {
+    const video = localVideoRef.current
+    if (!video) return
+    video.muted = true
+    if (video.srcObject !== stream) video.srcObject = stream
+    video.play().catch((err) => console.warn('Local video play error:', err))
+  }, [])
+
   useEffect(() => {
-    if (localVideoRef.current && localStreamRef.current) {
-      if (localVideoRef.current.srcObject !== localStreamRef.current) {
-        localVideoRef.current.srcObject = localStreamRef.current
-      }
-      localVideoRef.current.muted = true
-      localVideoRef.current.setAttribute('playsinline', 'true')
-      localVideoRef.current.play().catch(() => {})
-    }
-  }, [inWaitingRoom, mobileActiveView])
+    const stream = screenStreamRef.current || localStreamRef.current
+    if (stream) attachLocalStream(stream)
+  }, [inWaitingRoom, mobileActiveView, attachLocalStream])
 
   // Keep remote stream bound to remoteVideoRef whenever layout changes or stream updates
   useEffect(() => {
-    if (remoteVideoRef.current && remoteStreamRef.current) {
-      if (remoteVideoRef.current.srcObject !== remoteStreamRef.current) {
-        remoteVideoRef.current.srcObject = remoteStreamRef.current
-      }
-      remoteVideoRef.current.setAttribute('playsinline', 'true')
-      remoteVideoRef.current.play().catch((err) => {
-        if (remoteVideoRef.current) {
-          remoteVideoRef.current.muted = true
-          setIsRemoteAudioMutedByBrowser(true)
-          remoteVideoRef.current.play().catch(() => {})
-        }
-      })
-    }
-  }, [peerConnected, mobileActiveView])
+    if (remoteStreamRef.current) attachRemoteStream(remoteStreamRef.current)
+  }, [mobileActiveView, attachRemoteStream])
 
   // Smart Media Stream Acquisition (with Mobile & Laptop constraints and Audio Fallback)
   const getMediaStream = async (targetFacing: 'user' | 'environment' = 'user') => {
@@ -334,9 +327,16 @@ function InterviewRoom() {
       try {
         return await navigator.mediaDevices.getUserMedia({ video: true, audio: true })
       } catch (err2) {
-        console.warn('Camera blocked or unavailable, falling back to audio only:', err2)
-        setMediaNotice('Camera access unavailable. Connected via microphone only.')
-        return await navigator.mediaDevices.getUserMedia({ audio: true })
+        console.warn('Combined camera and microphone request failed:', err2)
+        try {
+          const video = await navigator.mediaDevices.getUserMedia({ video: videoConstraints })
+          setMediaNotice('Microphone access unavailable. Connected via camera only.')
+          return video
+        } catch {
+          const audio = await navigator.mediaDevices.getUserMedia({ audio: true })
+          setMediaNotice('Camera access unavailable. Connected via microphone only.')
+          return audio
+        }
       }
     }
   }
@@ -349,12 +349,7 @@ function InterviewRoom() {
     try {
       const stream = await getMediaStream(facingMode)
       localStreamRef.current = stream
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = stream
-        localVideoRef.current.muted = true
-        localVideoRef.current.setAttribute('playsinline', 'true')
-        localVideoRef.current.play().catch((e) => console.log('Local video play note:', e))
-      }
+      attachLocalStream(stream)
     } catch (err) {
       console.warn('Could not acquire media stream:', err)
       setMediaNotice('Could not access microphone or camera. Please check browser permissions.')
@@ -375,16 +370,6 @@ function InterviewRoom() {
     if (currentUserId) {
       socket.emit('register-user', { userId: currentUserId })
     }
-
-    // Join room using the canonical booking URL param to ensure both users match
-    socket.emit('join-room', {
-      roomId: canonicalRoomId,
-      bookingId: canonicalRoomId,
-      legacyRoomId: booking?.roomId,
-      userId: currentUserId,
-      name: myDisplayName,
-      role: isInterviewer ? 'interviewer' : 'learner',
-    })
 
     // Listen for WebRTC Signaling & Socket Events
     socket.on('user-connected', ({ socketId }: any) => {
@@ -423,39 +408,37 @@ function InterviewRoom() {
       await handleWebRTCOffer(socketId, offer)
     })
 
-    socket.on('answer', async ({ answer }: any) => {
+    socket.on('answer', async ({ socketId, answer }: any) => {
+      const pc = peerRef.current
+      if (!pc || socketId !== peerSocketIdRef.current || pc.signalingState !== 'have-local-offer') return
       console.log('Received WebRTC answer')
-      if (peerRef.current) {
-        try {
-          await peerRef.current.setRemoteDescription(new RTCSessionDescription(answer))
-          await processPendingIceCandidates(peerRef.current)
-          peerRef.current.getTransceivers().forEach((transceiver) => {
-            if (transceiver.direction === 'recvonly' || transceiver.direction === 'inactive') {
-              transceiver.direction = 'sendrecv'
-            }
-          })
-        } catch (e) {
-          console.error('Set remote description error:', e)
-        }
+      try {
+        await pc.setRemoteDescription(answer)
+        await processPendingIceCandidates(pc)
+      } catch (e) {
+        console.error('Set remote description error:', e)
       }
     })
 
-    socket.on('ice-candidate', async ({ candidate }: any) => {
+    socket.on('ice-candidate', async ({ socketId, candidate }: any) => {
       if (!candidate) return
-      if (peerRef.current && peerRef.current.remoteDescription && peerRef.current.remoteDescription.type) {
+      const pc = peerRef.current
+      if (pc && socketId !== peerSocketIdRef.current) return
+      if (pc?.remoteDescription) {
         try {
-          await peerRef.current.addIceCandidate(new RTCIceCandidate(candidate))
+          await pc.addIceCandidate(new RTCIceCandidate(candidate))
         } catch (e) {
           console.error('Add ICE candidate error:', e)
         }
       } else {
         // Queue candidate until remoteDescription is established
-        pendingIceCandidatesRef.current.push(candidate)
+        pendingIceCandidatesRef.current.push({ socketId, candidate })
       }
     })
 
-    socket.on('user-disconnected', () => {
-      console.log('Peer disconnected from room')
+    const resetPeer = () => {
+      clearTimeout(fallbackOfferTimeoutRef.current)
+      peerSocketIdRef.current = null
       setPeerConnected(false)
       receivedOfferRef.current = false
       pendingIceCandidatesRef.current = []
@@ -465,6 +448,11 @@ function InterviewRoom() {
         try { peerRef.current.close() } catch (e) {}
         peerRef.current = null
       }
+    }
+
+    socket.on('user-disconnected', ({ socketId }: any) => {
+      if (peerSocketIdRef.current && socketId !== peerSocketIdRef.current) return
+      resetPeer()
     })
 
     socket.on('message', (msg: any) => {
@@ -504,8 +492,8 @@ function InterviewRoom() {
       setInterviewStarted(false)
     })
 
-    socket.on('reconnect', () => {
-      setNetworkQuality('Reconnected')
+    // Socket.IO assigns a new socket ID on reconnect. Join once per connection.
+    socket.on('connect', () => {
       socket.emit('join-room', {
         roomId: canonicalRoomId,
         bookingId: canonicalRoomId,
@@ -514,6 +502,11 @@ function InterviewRoom() {
         name: myDisplayName,
         role: isInterviewer ? 'interviewer' : 'learner',
       })
+    })
+
+    socket.io.on('reconnect', () => {
+      resetPeer()
+      setNetworkQuality('Reconnected')
       setTimeout(() => setNetworkQuality('Excellent'), 3000)
     })
 
@@ -526,27 +519,32 @@ function InterviewRoom() {
     })
   }
 
+  // A replacement connection must not render the previous peer's ended tracks.
+  const createPeerConnection = (targetSocketId: string) => {
+    peerRef.current?.close()
+    peerSocketIdRef.current = targetSocketId
+    remoteStreamRef.current = null
+    if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null
+    setPeerConnected(false)
+    peerRef.current = new RTCPeerConnection(iceServersRef.current)
+    return peerRef.current
+  }
+
   // WebRTC Peer Connection - Initiator
   const createWebRTCOffer = async (targetSocketId: string) => {
-    if (peerRef.current) {
-      try { peerRef.current.close() } catch (e) {}
-    }
-
-    pendingIceCandidatesRef.current = []
-    peerRef.current = new RTCPeerConnection(iceServersRef.current)
-    const pc = peerRef.current
+    const pc = createPeerConnection(targetSocketId)
 
     // 1. Ensure local media stream is ready before creating offer
     let localStream = localStreamRef.current
-    if (!localStream || localStream.getTracks().length === 0) {
+    if (!localStream?.active) {
       try {
         localStream = await getMediaStream(facingMode)
-        localStreamRef.current = localStream
-        if (localVideoRef.current && localVideoRef.current.srcObject !== localStream) {
-          localVideoRef.current.srcObject = localStream
-          localVideoRef.current.muted = true
-          localVideoRef.current.play().catch(() => {})
+        if (pc !== peerRef.current) {
+          localStream.getTracks().forEach((track) => track.stop())
+          return
         }
+        localStreamRef.current = localStream
+        attachLocalStream(localStream)
       } catch (err) {
         console.warn('Initiator could not acquire local media stream:', err)
       }
@@ -555,7 +553,7 @@ function InterviewRoom() {
     if (localStream) {
       localStream.getTracks().forEach((track) => {
         const senders = pc.getSenders()
-        if (!senders.some((s) => s.track?.id === track.id)) {
+        if (track.readyState === 'live' && !senders.some((s) => s.track?.id === track.id)) {
           pc.addTrack(track, localStream!)
         }
       })
@@ -563,6 +561,7 @@ function InterviewRoom() {
 
     // 2. Accumulate incoming tracks without overwriting
     pc.ontrack = (event) => {
+      if (pc !== peerRef.current) return
       console.log('WebRTC ontrack received (initiator):', event.track.kind, event.track.id)
       if (!remoteStreamRef.current) {
         remoteStreamRef.current = new MediaStream()
@@ -582,7 +581,7 @@ function InterviewRoom() {
 
       event.track.onunmute = () => {
         console.log('Initiator remote track unmuted:', event.track.kind)
-        if (remoteStreamRef.current) {
+        if (pc === peerRef.current && remoteStreamRef.current) {
           attachRemoteStream(remoteStreamRef.current)
         }
       }
@@ -592,7 +591,7 @@ function InterviewRoom() {
     }
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && socketRef.current) {
+      if (pc === peerRef.current && event.candidate && socketRef.current) {
         const candData = event.candidate.toJSON ? event.candidate.toJSON() : {
           candidate: event.candidate.candidate,
           sdpMid: event.candidate.sdpMid,
@@ -630,7 +629,7 @@ function InterviewRoom() {
     try {
       // 4. Ensure transceiver direction is sendrecv
       pc.getTransceivers().forEach((transceiver) => {
-        if (transceiver.direction === 'recvonly' || transceiver.direction === 'inactive') {
+        if (transceiver.sender.track && transceiver.direction !== 'sendrecv') {
           transceiver.direction = 'sendrecv'
         }
       })
@@ -640,6 +639,7 @@ function InterviewRoom() {
         offerToReceiveVideo: true,
       })
       await pc.setLocalDescription(offer)
+      if (pc !== peerRef.current) return
       socketRef.current?.emit('offer', { targetId: targetSocketId, offer })
     } catch (err) {
       console.error('Create offer error:', err)
@@ -648,41 +648,27 @@ function InterviewRoom() {
 
   // WebRTC Peer Connection - Receiver (Callee)
   const handleWebRTCOffer = async (targetSocketId: string, offer: RTCSessionDescriptionInit) => {
-    if (peerRef.current) {
-      try { peerRef.current.close() } catch (e) {}
-    }
-
-    pendingIceCandidatesRef.current = []
-    peerRef.current = new RTCPeerConnection(iceServersRef.current)
-    const pc = peerRef.current
+    const pc = createPeerConnection(targetSocketId)
 
     // 1. Callee Track Timing: MUST acquire local media and add tracks BEFORE createAnswer
     let localStream = localStreamRef.current
-    if (!localStream || localStream.getTracks().length === 0) {
+    if (!localStream?.active) {
       try {
         localStream = await getMediaStream(facingMode)
-        localStreamRef.current = localStream
-        if (localVideoRef.current && localVideoRef.current.srcObject !== localStream) {
-          localVideoRef.current.srcObject = localStream
-          localVideoRef.current.muted = true
-          localVideoRef.current.play().catch(() => {})
+        if (pc !== peerRef.current) {
+          localStream.getTracks().forEach((track) => track.stop())
+          return
         }
+        localStreamRef.current = localStream
+        attachLocalStream(localStream)
       } catch (err) {
         console.warn('Callee could not acquire local media stream:', err)
       }
     }
 
-    if (localStream) {
-      localStream.getTracks().forEach((track) => {
-        const senders = pc.getSenders()
-        if (!senders.some((s) => s.track?.id === track.id)) {
-          pc.addTrack(track, localStream!)
-        }
-      })
-    }
-
     // 2. Accumulate incoming tracks without overwriting
     pc.ontrack = (event) => {
+      if (pc !== peerRef.current) return
       console.log('WebRTC ontrack received (receiver):', event.track.kind, event.track.id)
       if (!remoteStreamRef.current) {
         remoteStreamRef.current = new MediaStream()
@@ -702,7 +688,7 @@ function InterviewRoom() {
 
       event.track.onunmute = () => {
         console.log('Receiver remote track unmuted:', event.track.kind)
-        if (remoteStreamRef.current) {
+        if (pc === peerRef.current && remoteStreamRef.current) {
           attachRemoteStream(remoteStreamRef.current)
         }
       }
@@ -712,7 +698,7 @@ function InterviewRoom() {
     }
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && socketRef.current) {
+      if (pc === peerRef.current && event.candidate && socketRef.current) {
         const candData = event.candidate.toJSON ? event.candidate.toJSON() : {
           candidate: event.candidate.candidate,
           sdpMid: event.candidate.sdpMid,
@@ -751,34 +737,24 @@ function InterviewRoom() {
       await pc.setRemoteDescription(new RTCSessionDescription(offer))
       await processPendingIceCandidates(pc)
 
-      // Ensure all local tracks are attached to senders before createAnswer
+      if (pc !== peerRef.current) return
+      // Attach live tracks to the matching offered transceivers before answering.
       if (localStream) {
-        localStream.getTracks().forEach((track) => {
-          const senders = pc.getSenders()
-          const hasTrack = senders.some((s) => s.track?.id === track.id)
-          if (!hasTrack) {
-            const emptySender = senders.find((s) => !s.track)
-            if (emptySender) {
-              emptySender.replaceTrack(track).catch(() => {})
-            } else {
-              try { pc.addTrack(track, localStream!) } catch (e) {}
-            }
-          }
-        })
+        for (const track of localStream.getTracks()) {
+          if (track.readyState === 'live') pc.addTrack(track, localStream)
+        }
       }
 
       // 4. Video Transceiver Direction: Ensure transceivers are set to 'sendrecv'
       pc.getTransceivers().forEach((transceiver) => {
-        if (transceiver.direction === 'recvonly' || transceiver.direction === 'inactive') {
+        if (transceiver.sender.track && transceiver.direction !== 'sendrecv') {
           transceiver.direction = 'sendrecv'
         }
       })
 
-      const answer = await pc.createAnswer({
-        offerToReceiveAudio: true,
-        offerToReceiveVideo: true,
-      })
+      const answer = await pc.createAnswer()
       await pc.setLocalDescription(answer)
+      if (pc !== peerRef.current) return
       socketRef.current?.emit('answer', { targetId: targetSocketId, answer })
     } catch (err) {
       console.error('Handle offer error:', err)
@@ -872,9 +848,7 @@ function InterviewRoom() {
         localStreamRef.current.removeTrack(oldTrack)
         localStreamRef.current.addTrack(newVideoTrack)
 
-        if (localVideoRef.current) {
-          localVideoRef.current.srcObject = localStreamRef.current
-        }
+        attachLocalStream(localStreamRef.current)
         setFacingMode(newFacing)
       }
     } catch (e) {
@@ -914,9 +888,7 @@ function InterviewRoom() {
         }
 
         // Show screen share in local preview
-        if (localVideoRef.current) {
-          localVideoRef.current.srcObject = screenStream
-        }
+        attachLocalStream(screenStream)
 
         setIsScreenSharing(true)
         socketRef.current?.emit('screen-share-start', { roomId: canonicalRoomId })
@@ -956,9 +928,7 @@ function InterviewRoom() {
       }
     }
 
-    if (localVideoRef.current && localStreamRef.current) {
-      localVideoRef.current.srcObject = localStreamRef.current
-    }
+    if (localStreamRef.current) attachLocalStream(localStreamRef.current)
 
     setIsScreenSharing(false)
     socketRef.current?.emit('screen-share-stop', { roomId: canonicalRoomId })
