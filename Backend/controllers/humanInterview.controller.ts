@@ -1625,16 +1625,26 @@ export const getIceServers = async (req: AuthRequest, res: Response): Promise<an
       { urls: 'stun:stun.cloudflare.com:3478' },
     ];
 
-    if (process.env.METERED_API_KEY) {
+    const apiKey = process.env.METERED_API_KEY?.trim();
+    const appName = process.env.METERED_APP_NAME?.trim().replace(/\.metered\.live$/i, '') || 'hireready';
+    if (apiKey && /^[a-z0-9-]+$/i.test(appName)) {
       try {
-        const appName = process.env.METERED_APP_NAME || 'hireready';
-        const meteredRes = await axios.get(`https://${appName}.metered.ca/api/v1/turn/credentials?apiKey=${process.env.METERED_API_KEY}`, { timeout: 3000 });
-        if (Array.isArray(meteredRes.data) && meteredRes.data.length > 0) {
-          return res.status(200).json([...defaultServers, ...meteredRes.data]);
+        const { data } = await axios.get(`https://${appName}.metered.live/api/v1/turn/credentials`, {
+          params: { apiKey },
+          timeout: 5000,
+        });
+        const turnServers = Array.isArray(data) ? data
+          .filter((server) => /^turns?:/i.test(server?.urls) && server.username && server.credential)
+          .map(({ urls, username, credential }) => ({ urls, username, credential })) : [];
+        if (turnServers.length) {
+          return res.status(200).json([...defaultServers, ...turnServers]);
         }
+        console.warn('Metered returned no usable TURN servers. Using STUN only.');
       } catch (err) {
-        console.warn('Metered dynamic fetch note:', (err as any).message);
+        console.warn('Metered TURN request failed. Using STUN only.', axios.isAxiosError(err) ? err.response?.status ?? err.code : '');
       }
+    } else {
+      console.warn('Missing Metered API key or invalid app name. Using STUN only.');
     }
 
     return res.status(200).json(defaultServers);
